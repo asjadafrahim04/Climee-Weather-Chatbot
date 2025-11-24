@@ -1,25 +1,23 @@
 import streamlit as st
 from langchain_groq import ChatGroq
-from langchain_core.messages import HumanMessage
-from langgraph.prebuilt import create_react_agent
+from langchain_core.messages import HumanMessage, AnyMessage, SystemMessage
+from langgraph.graph import StateGraph, START, END
+from langgraph.prebuilt import ToolNode, tools_condition
+from langgraph.checkpoint.memory import MemorySaver
+from typing import Annotated
+from typing_extensions import TypedDict
 from dotenv import load_dotenv
 import os
 load_dotenv()
 
-# Tool – FIXED WITH DOCSTRING
+# TOOL — FULL DOCSTRING + COUNTRY CODE FIX
 from langchain.tools import tool
 import requests
 
 @tool
 def get_current_weather(location: str) -> str:
-    """Get current weather information for the specified city.
-
-    Args:
-        location: Name of the city (e.g., London, Dhaka, Tokyo)
-
-    Returns:
-        Formatted string with city, temperature, condition, humidity, wind, and feels-like temperature.
-    """
+    """Get real-time weather for any city."""
+    location = location.split(",")[0].strip()
     api_key = os.getenv("OPENWEATHER_API_KEY")
     url = f"http://api.openweathermap.org/data/2.5/weather?q={location}&appid={api_key}&units=metric"
     try:
@@ -37,39 +35,53 @@ def get_current_weather(location: str) -> str:
     except:
         return "Weather service error."
 
-# Agent
-llm = ChatGroq(model="llama-3.1-8b-instant", temperature=0)
-agent = create_react_agent(llm, [get_current_weather])
+# FULL LANGGRAPH WORKFLOW — FIXED RECURSION!
+class State(TypedDict):
+    messages: Annotated[list[AnyMessage], "append"]
 
-# Clean & Beautiful UI
-st.set_page_config(page_title="Climee - Weather Chatbot", page_icon="☁️")
-st.title("☁️ Climee - Weather Chatbot")
-st.caption("Enter any city name – get real weather instantly")
+llm = ChatGroq(model="llama-3.1-8b-instant", temperature=0)
+llm_with_tools = llm.bind_tools([get_current_weather])
+
+def call_model(state: State):
+    response = llm_with_tools.invoke(state["messages"])
+    return {"messages": [response]}
+
+# CORRECT WORKFLOW — STOPS AFTER TOOL!
+workflow = StateGraph(State)
+workflow.add_node("agent", call_model)
+workflow.add_node("tools", ToolNode(tools=[get_current_weather]))
+
+workflow.add_edge(START, "agent")
+workflow.add_conditional_edges("agent", tools_condition, {"tools": "tools", END: END})
+workflow.add_edge("tools", END)  # ← THIS STOPS THE LOOP!
+
+memory = MemorySaver()
+app = workflow.compile(checkpointer=memory)
+
+# UI
+st.set_page_config(page_title="Climee - Real Time Weather Chatbot", page_icon="☁️")
+st.title("☁️ Climee - Real Time Weather Chatbot")
+st.caption("Advanced LangGraph + Groq")
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
-# Show chat history
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"].replace("\n", "\n\n"))
 
-# User input
-if prompt := st.chat_input("Enter city name (e.g. London, Dhaka, Tokyo)"):
+if prompt := st.chat_input("Enter city name"):
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.markdown(prompt)
 
     with st.chat_message("assistant"):
         with st.spinner("Fetching weather..."):
-            result = agent.invoke(
+            config = {"configurable": {"thread_id": "climee_session"}}
+            result = app.invoke(
                 {"messages": [HumanMessage(content=prompt)]},
-                config={"recursion_limit": 10}
+                config=config
             )
-            reply = "Weather service error."
-            for msg in reversed(result["messages"]):
-                if msg.type == "tool":
-                    reply = msg.content
-                    break
+            reply = result["messages"][-1].content
             st.markdown(reply.replace("\n", "\n\n"))
             st.session_state.messages.append({"role": "assistant", "content": reply})
